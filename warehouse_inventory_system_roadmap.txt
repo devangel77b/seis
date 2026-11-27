@@ -1,0 +1,183 @@
+================================================================================
+WAREHOUSE LAB & FTC ROBOTICS INVENTORY SYSTEM
+System Architecture Description, Design Rationale, and Implementation Roadmap
+================================================================================
+
+1. SYSTEM OVERVIEW & PURPOSE
+--------------------------------------------------------------------------------
+This system is a relational database-backed inventory and asset tracking 
+platform designed for a high school STEM lab, engineering workspace, and FIRST 
+Tech Challenge (FTC) competition robotics program. Modeled on warehouse 
+logistics, it tracks physical assets across a former auto-shop lab space, 
+supporting rapid barcode-driven movement, hierarchical containment, and 
+granular status tracking.
+
+Core Objectives:
+- Eliminate manual text entry and dropdown navigation during daily lab use.
+- Support nested physical containment (parts inside bins, bins inside cabinets, 
+  cabinets inside room zones).
+- Maintain clean separation between core asset identity and class-specific 
+  technical metadata.
+- Provide deterministic, zero-indexed Python tooling for label printing, 
+  database interaction, and barcode scanning.
+
+
+2. CORE ARCHITECTURAL & DESIGN DECISIONS (WITH RATIONALE)
+--------------------------------------------------------------------------------
+
+2.1 Relational Database (MySQL / MariaDB) over File Serialization (Pickle/Git)
+- Decision: Store all inventory state in a relational database (MySQL/MariaDB) 
+  rather than serializing Python objects to disk or tracking flat files in Git.
+- Rationale:
+  * Concurrency & Safety: Multiple barcode scanners and stations can read and 
+    update locations simultaneously without file-lock collisions or merge 
+    conflicts.
+  * Referential Integrity: Foreign key constraints guarantee that an item 
+    cannot be placed inside a non-existent container or orphaned when records 
+    change.
+  * Query Performance: Filtering by operational status, locating all parts in 
+    a specific room zone, or auditing consumables requires simple SQL joins 
+    rather than deserializing an entire object graph into memory.
+
+2.2 Class Table Inheritance (Master `items` Table + Extension Tables)
+- Decision: Use a central `items` table for universal attributes paired with 
+  dedicated extension tables (`item_containers`, `item_tools`, 
+  `item_components`, `item_consumables`) sharing a 1:1 primary/foreign key.
+- Rationale:
+  * Avoids Sparse Tables: Storing serial numbers, voltage ratings, and thread 
+    pitches in a single table leaves most columns NULL for any given row.
+  * Enforces Schema Constraints: Extension tables allow strict column types 
+    and NOT NULL constraints specific to each asset class (e.g., `quantity` and 
+    `reorder_threshold` for consumables; `calibration_due` or `serial_number` 
+    for tools).
+  * Unified Scanning & Hierarchy: Because every physical object has a single 
+    row in `items`, the barcode lookup and containment tree only need to query 
+    one master ID space.
+
+2.3 Self-Referencing Adjacency List (`parent_id`) for Containment & Locations
+- Decision: Model physical location and nesting via a self-referencing 
+  `parent_id` foreign key on the `items` table (`parent_id -> items.id`), 
+  augmented by structured location strings (e.g., `L.0:A.0:B.0:S.0`) for top-
+  level fixed zones.
+- Rationale:
+  * Arbitrary Nesting Depth: A screw bag can sit inside a small parts organizer, 
+    which sits inside a 12-gallon tote, which sits on a specific shelf in 
+    `B116 back room wall`. Moving the tote automatically updates the effective 
+    location of everything inside it without updating child rows.
+  * Unified Container Model: Rooms, walls, shelving units, totes, and robot 
+    sub-assemblies all act as parent nodes in the same hierarchy.
+
+2.4 Scoped Operational Status Tracking
+- Decision: Apply operational status flags (`spare`, `installed`, `RFI` [Ready 
+  For Issue], `needs repair`, `retired`) to components, tools, and designated 
+  assemblies, while omitting operational status from pure storage containers.
+- Rationale:
+  * Domain Accuracy: A plastic storage bin does not have an "installed on robot" 
+    or "RFI" lifecycle state in the same way a motor, sensor, or torque wrench 
+    does. Separating container capacity/state from part readiness prevents 
+    ambiguous queries when students search for usable robot parts.
+
+2.5 Application-Level Identifiers & Structured Barcode Encoding
+- Decision: Decouple physical barcode strings from internal auto-increment 
+  database primary keys, encoding object type, branch/lab code, and a unique 
+  identifier into the printed barcode (e.g., prefixing type/location codes) 
+  rather than raw UUIDs on small labels.
+- Rationale:
+  * Print Density Limits: On 30x20 mm thermal labels printed at 203 DPI, a full 
+    128-bit UUID in Code 128 exceeds safe bar width tolerances (minimum 3 dots 
+    per module) and becomes unscannable. Compact, structured IDs keep bar widths 
+    crisp and reliable.
+  * Schema Portability: Decoupling printed tags from auto-increment IDs allows 
+    database migrations or re-indexing without reprinting physical stickers.
+
+2.6 Hardware & Label Standardization (Clabel 221B + ReportLab)
+- Decision: Standardize on two label form factors generated programmatically 
+  via Python and ReportLab, printed via CUPS/TSPL at 203 DPI (aligned to 3 dots 
+  per line):
+  1. 50x30 mm (Code 128 + human-readable text): Shelves, totes, large tools.
+  2. 30x20 mm (2D QR/DataMatrix + short human-readable title): Small bins, 
+     individual components, and spine/case labels.
+- Rationale:
+  * Mislabeling Prevention: Including human-readable titles directly on the 
+    barcode label prevents students from applying the wrong sticker during 
+    batch printing.
+  * Resolution Alignment: Designing vector coordinates in ReportLab locked to 
+    integer multiples of the printhead dot pitch (3 dots at 203 DPI) eliminates 
+    anti-aliasing blur on thermal transfer/direct thermal output.
+
+2.7 Two-Scan Check-In Workflow & Laminated Location Sheets
+- Decision: Implement a stateful two-scan loop (`SCAN ITEM` -> `SCAN TARGET 
+  CONTAINER/LOCATION`) backed by laminated desk/wall reference sheets for 
+  high or fixed shelf barcodes.
+- Rationale:
+  * Zero-Friction Adoption: High school students and lab members will bypass 
+    an inventory system if checking a part back in requires typing or clicking 
+    through web forms. Two consecutive scans take under two seconds.
+  * Ergonomics: Laminated location sheets at packing stations let users scan 
+    high wall racks (`B116`) without climbing ladders or stretching scanner 
+    cables.
+
+2.8 Python Data Model Design (`__slots__` & Stub-First Development)
+- Decision: Represent hydrated database records in Python using classes with 
+  `__slots__` (instantiated on demand per scan/transaction rather than loading 
+  the entire warehouse into RAM), using 0-based indexing across internal logs 
+  and debugging outputs.
+- Rationale:
+  * Memory & Attribute Safety: `__slots__` reduces per-instance memory overhead 
+    and prevents accidental dynamic attribute creation from typos during rapid 
+    CLI/scanner loop execution.
+  * Consistency: Enforcing 0-based indexing in logs aligns internal state 
+    reporting with Python's native indexing model.
+
+
+3. PHASED IMPLEMENTATION ROADMAP
+--------------------------------------------------------------------------------
+
+Phase 1: Database Schema & Core Data Access Layer (Foundation)
+- [ ] Write MySQL/MariaDB DDL script (`schema.sql`):
+      * Create `items` master table (`id`, `barcode`, `item_class`, `name`, 
+        `description`, `parent_id`, `location_code`, `created_at`, `updated_at`).
+      * Create class extension tables (`item_containers`, `item_tools`, 
+        `item_components`, `item_consumables`) with `ON DELETE CASCADE`.
+      * Create `inventory_transactions` audit log table (`id`, `item_id`, 
+        `old_parent_id`, `new_parent_id`, `user_id`, `timestamp`, `action`).
+      * Add indexes on `barcode`, `parent_id`, and `item_class`.
+- [ ] Implement `db.py` connection wrapper using parameterized queries to 
+      prevent SQL injection and manage transaction commits/rollbacks.
+
+Phase 2: Python Domain Models (`models/` or `item.py`)
+- [ ] Write class stubs using `__slots__` for `BaseItem` and subclasses 
+      (`Container`, `Tool`, `Component`, `Consumable`).
+- [ ] Implement hydration/serialization methods (`from_db_row()`, `save()`) 
+      and recursive hierarchy traversal (`get_ancestors()`, `get_children()`, 
+      `get_full_location_path()`).
+- [ ] Add cycle-detection validation so a container cannot be scanned inside 
+      itself or one of its own descendants.
+
+Phase 3: Barcode & Label Generation Pipeline (`labels.py`)
+- [ ] Build CSV/database-driven ReportLab generator supporting both 50x30 mm 
+      (Code 128) and 30x20 mm (QR/DataMatrix) templates.
+- [ ] Enforce 203 DPI / 3-dot module alignment and monospace font rendering 
+      (Ubuntu Monospace) for human-readable text.
+- [ ] Add batch PDF output for generating laminated location reference sheets.
+- [ ] Integrate direct CUPS (`lp`) printing flag for the Clabel 221B printer.
+
+Phase 4: Two-Scan CLI / Scanner Daemon (`scanner.py`)
+- [ ] Build the primary scanner event loop reading HID keyboard-wedge input:
+      * State 0 (IDLE): Wait for first scan -> validate `item_barcode` -> 
+        transition to State 1 (AWAITING_DESTINATION) with timeout reset.
+      * State 1 (AWAITING_DESTINATION): Wait for second scan -> validate 
+        target is a valid container/location -> execute atomic DB update + 
+        audit log insert -> emit audible/terminal confirmation -> reset to 
+        State 0.
+- [ ] Support special control barcodes (`CMD:CANCEL`, `CMD:STATUS_RFI`, 
+      `CMD:STATUS_REPAIR`, `CMD:INSPECT`) so status changes also require zero 
+      keyboard typing.
+
+Phase 5: Search, Audit & Web/CLI Reporting Interface
+- [ ] Build fast CLI lookup tool (`find_item.py`) to locate any part and print 
+      its full container nesting path and current operational status.
+- [ ] Add consumable low-stock query and tool check-out/overdue report.
+- [ ] (Optional) Expose a lightweight local web dashboard (Flask/FastAPI) on 
+      the lab server for read-only student part searches and CSV label export.
+================================================================================
